@@ -184,14 +184,22 @@ fn ods_value(c: &craft_ods::Cell) -> String {
     if c.covered {
         return String::new();
     }
-    let typed = match (c.value_type, c.raw.as_deref().map(str::trim)) {
-        (Some(T::Float | T::Boolean), Some(_)) => c.value().map(|v| format_value(&v)),
+    let raw = c.raw.as_deref().map(xml_trim);
+    let typed = match (c.value_type, raw) {
+        (Some(T::Float), Some(_)) => c.value().map(|v| format_value(&v)),
+        (Some(T::Boolean), Some("true" | "1")) => Some("TRUE".to_string()),
+        (Some(T::Boolean), Some("false" | "0")) => Some("FALSE".to_string()),
         (Some(T::Date), Some(v)) => iso_datetime(v),
         (Some(T::Time), Some(v)) => iso_time(v),
         (Some(T::Percentage | T::Currency | T::String), Some(_)) if c.text.is_empty() => c.value().map(|v| format_value(&v)),
         _ => None,
     };
-    typed.unwrap_or_else(|| clamp_cell(c.text.clone()))
+    clamp_cell(typed.unwrap_or_else(|| c.text.clone()))
+}
+
+/// `v` without the XML whitespace (space, tab, CR, LF) XML Schema allows around a value.
+fn xml_trim(v: &str) -> &str {
+    v.trim_matches([' ', '\t', '\r', '\n'])
 }
 
 /// An ISO 8601 date or date-time (`2024-03-05`, `2024-03-05T13:45:00.000`) as `yyyy-mm-dd`,
@@ -199,7 +207,7 @@ fn ods_value(c: &craft_ods::Cell) -> String {
 /// calendar date and clock time.
 fn iso_datetime(v: &str) -> Option<String> {
     use chrono::Datelike;
-    let v = v.trim();
+    let v = xml_trim(v);
     let (date, time) = match v.split_once('T') {
         Some((date, time)) => (date, Some(time)),
         None => (v, None),
@@ -213,32 +221,84 @@ fn iso_datetime(v: &str) -> Option<String> {
         }
         _ => date,
     };
-    let date = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
-    let mut out = format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day());
+    // The date is `yyyy-mm-dd`; a one-digit month or day is read too (#2154). The year has at
+    // least four digits, no leading zero past four, and may be negative, as XML Schema allows.
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let bce = date.starts_with('-');
+    let mut parts = date.strip_prefix('-').unwrap_or(date).split('-');
+    let (Some(y), Some(m), Some(d), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return None;
+    };
+    if !((y.len() == 4 || (y.len() > 4 && !y.starts_with('0'))) && digits(y) && digits(m) && m.len() <= 2 && digits(d) && d.len() <= 2) {
+        return None;
+    }
+    // XML Schema 1.0 has no year 0 and applies the leap-year rule to the year as written, so
+    // `-0004-02-29` is a date and `-0001-02-29` is not.
+    let year: i32 = y.parse().ok()?;
+    if year == 0 {
+        return None;
+    }
+    let mut date = chrono::NaiveDate::from_ymd_opt(if bce { -year } else { year }, m.parse().ok()?, d.parse().ok()?)?;
+    let mut clock = (chrono::NaiveTime::MIN, "");
     if let Some(time) = time {
-        let clock = clock_time(time)?;
-        if clock != chrono::NaiveTime::MIN {
-            out.push(' ');
-            out.push_str(&hh_mm(clock));
+        // `24:00:00` is midnight at the end of the day, which is the next day's start.
+        if end_of_day(without_zone(time)?) {
+            date = date.succ_opt()?;
+            // The year after `-0001` is `0001`.
+            if date.year() == 0 {
+                date = date.with_year(1)?;
+            }
+        } else {
+            clock = clock_time(time)?;
         }
+    }
+    let sign = if date.year() < 0 { "-" } else { "" };
+    let mut out = format!("{sign}{:04}-{:02}-{:02}", date.year().unsigned_abs(), date.month(), date.day());
+    if clock != (chrono::NaiveTime::MIN, "") {
+        out.push(' ');
+        out.push_str(&hh_mm(clock));
     }
     Some(out)
 }
 
-/// A clock time `hh:mm[:ss[.s…]]` with an optional `Z` or `±hh:mm` zone (one, not both), which is
-/// left out.
-fn clock_time(t: &str) -> Option<chrono::NaiveTime> {
-    let t = match (t.strip_suffix('Z'), t.rfind(['+', '-'])) {
-        (Some(t), _) => t,
+/// `24:00`, `24:00:00` or `24:00:00.0…`.
+fn end_of_day(t: &str) -> bool {
+    let Some(rest) = t.strip_prefix("24:00") else {
+        return false;
+    };
+    match rest.strip_prefix(":00") {
+        None => rest.is_empty(),
+        Some("") => true,
+        Some(f) => f.strip_prefix('.').is_some_and(|z| !z.is_empty() && z.bytes().all(|b| b == b'0')),
+    }
+}
+
+/// A time with its optional `Z` or `±hh:mm` zone (one, not both) left out.
+fn without_zone(t: &str) -> Option<&str> {
+    match (t.strip_suffix('Z'), t.rfind(['+', '-'])) {
+        (Some(t), _) => Some(t),
         (None, Some(i)) => {
             zone_offset(t.get(i + 1..)?)?;
-            t.get(..i)?
+            t.get(..i)
         }
-        (None, None) => t,
-    };
+        (None, None) => Some(t),
+    }
+}
+
+/// A clock time `hh:mm[:ss[.s…]]` with an optional `Z` or `±hh:mm` zone (one, not both), which is
+/// left out, and the seconds' digits past the ninth (finer than a nanosecond), without trailing
+/// zeros.
+fn clock_time(t: &str) -> Option<(chrono::NaiveTime, &str)> {
+    let t = without_zone(t)?;
+    // chrono skips whitespace that a value may not carry.
+    if !t.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let finer = t.split_once('.').and_then(|(_, f)| f.get(9..)).unwrap_or("");
+    let finer = finer.get(..MAX_CELL_CHARS).unwrap_or(finer).trim_end_matches('0');
     let clock = chrono::NaiveTime::parse_from_str(t, "%H:%M:%S%.f").or_else(|_| chrono::NaiveTime::parse_from_str(t, "%H:%M")).ok()?;
     // A leap second (`23:59:60`) is not a time a cell holds.
-    (chrono::Timelike::nanosecond(&clock) < 1_000_000_000).then_some(clock)
+    (chrono::Timelike::nanosecond(&clock) < 1_000_000_000).then_some((clock, finer))
 }
 
 /// A zone offset's `hh:mm`, two digits each and at most `14:00` as XML Schema allows.
@@ -252,12 +312,13 @@ fn zone_offset(z: &str) -> Option<()> {
     (z.hour() < 14 || (z.hour() == 14 && z.minute() == 0)).then_some(())
 }
 
-/// `hh:mm`, with `:ss` when the seconds aren't zero and their fraction when it isn't.
-fn hh_mm(t: chrono::NaiveTime) -> String {
+/// `hh:mm`, with `:ss` when the seconds aren't zero and their fraction when it isn't. `finer` is
+/// the fraction's digits past the ninth.
+fn hh_mm((t, finer): (chrono::NaiveTime, &str)) -> String {
     use chrono::Timelike;
     let (h, m, s, nanos) = (t.hour(), t.minute(), t.second(), t.nanosecond());
-    if nanos != 0 {
-        let fraction = format!("{nanos:09}");
+    if nanos != 0 || !finer.is_empty() {
+        let fraction = format!("{nanos:09}{finer}");
         format!("{h:02}:{m:02}:{s:02}.{}", fraction.trim_end_matches('0'))
     } else if s == 0 {
         format!("{h:02}:{m:02}")
@@ -270,7 +331,7 @@ fn hh_mm(t: chrono::NaiveTime) -> String {
 /// `hh:mm[:ss]`, a duration's days counted as hours and a negative one with a leading `-`.
 /// `None` for anything else, years and months included.
 fn iso_time(v: &str) -> Option<String> {
-    let t = v.trim();
+    let t = xml_trim(v);
     let (negative, t) = match t.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, t),
@@ -287,7 +348,11 @@ fn iso_time(v: &str) -> Option<String> {
         return None;
     }
     let mut any = !days.is_empty();
-    let days: u64 = if days.is_empty() { 0 } else { days.strip_suffix('D')?.parse().ok()? };
+    let days: u64 = match days.strip_suffix('D') {
+        _ if days.is_empty() => 0,
+        Some(d) if !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()) => d.parse().ok()?,
+        _ => return None,
+    };
     let (mut h, mut m, mut s) = (0u64, 0u64, 0u64);
     // The seconds' fraction digits, kept as written.
     let mut fraction = String::new();
@@ -415,6 +480,77 @@ mod tests {
         .unwrap();
         let (_, rows) = read_rows(&book, Pick::Name("Dates")).unwrap();
         assert_eq!(rows, [["offset then Z", "Z then offset", "2024-03-05 13:45"]]);
+    }
+
+    #[test]
+    fn an_ods_boolean_with_spaces_reads_its_value() {
+        let book = spreadsheet(
+            r#"<table:table table:name="Flags">
+              <table:table-row><table:table-cell office:value-type="boolean" office:boolean-value=" true "><text:p>YES</text:p></table:table-cell><table:table-cell office:value-type="boolean" office:boolean-value=" 0"><text:p>NO</text:p></table:table-cell><table:table-cell office:value-type="boolean" office:boolean-value="maybe"><text:p>perhaps</text:p></table:table-cell><table:table-cell office:value-type="boolean" office:boolean-value="&#160;true"><text:p>nbsp</text:p></table:table-cell></table:table-row>
+            </table:table>"#,
+        )
+        .unwrap();
+        let (_, rows) = read_rows(&book, Pick::Name("Flags")).unwrap();
+        assert_eq!(rows, [["TRUE", "FALSE", "perhaps", "nbsp"]]);
+    }
+
+    #[test]
+    fn a_date_has_one_or_two_digit_months_and_days() {
+        assert_eq!(iso_datetime("2024-3-5").as_deref(), Some("2024-03-05"));
+        assert_eq!(iso_datetime("2024-03-5T13:45:00").as_deref(), Some("2024-03-05 13:45"));
+        assert_eq!(iso_datetime("2024-003-05"), None);
+        assert_eq!(iso_datetime("2024--05"), None);
+        assert_eq!(iso_datetime("2024-03-+5"), None);
+        assert_eq!(iso_datetime("-0001-12-31T24:00:00").as_deref(), Some("0001-01-01"));
+        assert_eq!(iso_datetime("-0001-02-28T24:00:00").as_deref(), Some("-0001-03-01"));
+        assert_eq!(iso_datetime("-0001-02-29"), None);
+        assert_eq!(iso_datetime("-0004-02-29").as_deref(), Some("-0004-02-29"));
+        assert_eq!(iso_datetime("0000-01-01"), None);
+        assert_eq!(iso_datetime("\u{a0}2024-03-05T24:00:00"), None);
+        assert_eq!(iso_time("\u{a0}13:45"), None);
+        let late = format!("13:45:00.{}1", "0".repeat(MAX_CELL_CHARS + 10));
+        assert_eq!(iso_time(&late).as_deref(), Some("13:45"));
+        assert_eq!(iso_datetime("+2024-03-05"), None);
+        assert_eq!(iso_datetime("24-03-05"), None);
+        assert_eq!(iso_datetime("-2024-03-05").as_deref(), Some("-2024-03-05"));
+        assert_eq!(iso_datetime("12024-03-05").as_deref(), Some("12024-03-05"));
+        assert_eq!(iso_datetime("02024-03-05"), None);
+        assert_eq!(iso_datetime("0024-03-05").as_deref(), Some("0024-03-05"));
+        assert_eq!(iso_datetime("-1000-12-31T24:00:00").as_deref(), Some("-0999-01-01"));
+        assert_eq!(iso_datetime("2024-03-05").as_deref(), Some("2024-03-05"));
+    }
+
+    #[test]
+    fn twenty_four_hundred_is_the_next_day() {
+        assert_eq!(iso_datetime("2024-03-05T24:00:00").as_deref(), Some("2024-03-06"));
+        assert_eq!(iso_datetime("2024-12-31T24:00:00").as_deref(), Some("2025-01-01"));
+        assert_eq!(iso_datetime("2024-02-28T24:00:00").as_deref(), Some("2024-02-29"));
+        assert_eq!(iso_datetime("2023-02-28T24:00").as_deref(), Some("2023-03-01"));
+        assert_eq!(iso_datetime("2024-03-05T24:00:00.000Z").as_deref(), Some("2024-03-06"));
+        assert_eq!(iso_datetime("2024-03-05T24:00:01"), None);
+        assert_eq!(iso_datetime("2024-03-05T24:00:00.5"), None);
+        assert_eq!(iso_datetime("2024-03-05T24:00:00+02:00Z"), None);
+        // A clock time alone stays within a day; a duration says `P1D` or `PT24H`.
+        assert_eq!(iso_time("24:00"), None);
+    }
+
+    #[test]
+    fn duration_days_are_digits() {
+        assert_eq!(iso_time("P+1D"), None);
+        assert_eq!(iso_time("PD"), None);
+        assert_eq!(iso_time("P-1DT1H"), None);
+        assert_eq!(iso_time("P1DT1H").as_deref(), Some("25:00"));
+    }
+
+    #[test]
+    fn a_fraction_finer_than_a_nanosecond_keeps_its_digits() {
+        assert_eq!(iso_datetime("2024-03-05T00:00:00.0000000001").as_deref(), Some("2024-03-05 00:00:00.0000000001"));
+        assert_eq!(iso_datetime("2024-03-05T00:00:00.0000000000").as_deref(), Some("2024-03-05"));
+        assert_eq!(iso_time("13:45:00.1234567891").as_deref(), Some("13:45:00.1234567891"));
+        assert_eq!(iso_time("13:45:00.1234567890").as_deref(), Some("13:45:00.123456789"));
+        assert_eq!(iso_time("13:45:00.123456789").as_deref(), Some("13:45:00.123456789"));
+        let long = format!("13:45:00.1{}", "1".repeat(100_000));
+        assert!(iso_time(&long).is_some_and(|t| t.chars().count() <= MAX_CELL_CHARS + 20));
     }
 
     #[test]
